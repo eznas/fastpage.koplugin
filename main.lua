@@ -19,11 +19,19 @@ fastpage.koplugin — 极速翻页（FAST 瞬时刷新）。
 版本护栏：pcall(require) + 方法存在性检查，任一不符则静默失效、回退原生。
 ]]
 
+local Device = require("device")
 local logger = require("logger")
+local Screen = Device.screen
+local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 
 local ENABLED_KEY = "fastpage_enabled"
 local GLOBAL_KEY = "fastpage_global"
+local PULL_REFRESH_KEY = "fastpage_pull_refresh"
+local PULL_REFRESH_WIDTH_RATIO = 0.5   -- 中央横向 50% 区域
+local PULL_REFRESH_Y_RATIO = 0.30      -- 上半屏 30% 处开始
+local PULL_REFRESH_HEIGHT_RATIO = 0.40 -- 向下覆盖到 70% 高度
+local PULL_REFRESH_MIN_DISTANCE_RATIO = 0.15 -- 至少下拉屏幕高度 15%
 
 -- 双语文案：按界面语言取中文或英文（插件不依赖 .po 翻译）。
 local function isZhUi()
@@ -46,6 +54,11 @@ local function isGlobal()
     return G_reader_settings ~= nil and G_reader_settings:isTrue(GLOBAL_KEY)
 end
 
+-- 中央下拉全刷：独立于主开关，始终可用
+local function isPullRefresh()
+    return G_reader_settings ~= nil and G_reader_settings:isTrue(PULL_REFRESH_KEY)
+end
+
 -- 翻页标记：onPageUpdate 置位，_repaint 结束清位。
 local pending = false
 local hooks_installed = false
@@ -54,9 +67,6 @@ local function installHooks()
     if hooks_installed then return end
     hooks_installed = true
 
-    local UIManager = require("ui/uimanager")
-    local Device = require("device")
-    local Screen = Device and Device.screen
     if not Screen or type(Screen.refreshFast) ~= "function" then
         logger.warn("fastpage: Screen:refreshFast unavailable, stay idle")
         return
@@ -113,22 +123,77 @@ local FastPage = WidgetContainer:extend{
 
 function FastPage:init()
     installHooks()
+    self:registerPullRefreshZone()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+end
+
+-- 屏幕中央下拉手势 → 整屏全刷（清 FAST 累积的残影）。
+-- 用 InputContainer 的 touch zone 机制：在中上部区域注册 swipe-down，
+-- 覆盖 paging/rolling 的 swipe/pan，避免下拉被吃掉变成翻页/滚动。
+-- 实时读取开关，关闭时 handler 返回 false 让手势继续传递。
+function FastPage:registerPullRefreshZone()
+    if not Device:isTouchDevice() or not self.ui or not self.ui.registerTouchZones then return end
+    local zone = {
+        ratio_x = (1 - PULL_REFRESH_WIDTH_RATIO) / 2,
+        ratio_y = PULL_REFRESH_Y_RATIO,
+        ratio_w = PULL_REFRESH_WIDTH_RATIO,
+        ratio_h = PULL_REFRESH_HEIGHT_RATIO,
+    }
+    local overrides = {
+        "paging_swipe", "rolling_swipe",
+        "paging_pan", "rolling_pan",
+        "paging_pan_release",
+    }
+    self.ui:registerTouchZones({
+        {
+            id = "fastpage_pull_refresh",
+            ges = "swipe",
+            screen_zone = zone,
+            overrides = overrides,
+            handler = function(ges)
+                if not isPullRefresh() then return false end
+                if ges.direction ~= "south" then return false end
+                local min_dist = Screen:getHeight() * PULL_REFRESH_MIN_DISTANCE_RATIO
+                if (ges.distance or 0) < min_dist then return false end
+                logger.dbg("fastpage: center pull-down full refresh")
+                UIManager:setDirty(nil, "full")
+                return true
+            end,
+        },
+    })
+    -- 同时屏蔽 pan/pan_release，避免下拉被当成滚动
+    self.ui:registerTouchZones({
+        {
+            id = "fastpage_pull_refresh_pan",
+            ges = "pan",
+            screen_zone = zone,
+            overrides = { "paging_pan", "rolling_pan" },
+            handler = function() return isPullRefresh() end,
+        },
+        {
+            id = "fastpage_pull_refresh_pan_release",
+            ges = "pan_release",
+            screen_zone = zone,
+            overrides = { "paging_pan_release" },
+            handler = function() return isPullRefresh() end,
+        },
+    })
 end
 
 function FastPage:showAbout()
     -- 与 vterm 的"关于"同款: 名称版本+简介+GitHub, smallinfofont 小字号, 无图标
     local Font = require("ui/font")
     local InfoMessage = require("ui/widget/infomessage")
-    local UIManager = require("ui/uimanager")
-    local version = "0.5.3"
+    local version = "0.5.4"
     local text = table.concat({
         L("极速翻页", "Instant page turn") .. " v" .. version,
         "",
         L("翻页/界面刷新降级为最快的 FAST 波形：无黑闪、无动画，残影会累积，手动全刷清除。",
           "Downgrades page/UI refreshes to the fastest FAST waveform: no flash, no animation. Ghosting accumulates; clear with a manual full refresh."),
+        L("新增：屏幕中央下拉全刷——开启后在屏幕中央上 30%~70% 区域向下滑动即可整屏刷新清残影。",
+          "New: center pull-down full refresh — swipe down in the central 30%~70% band to clear ghosting."),
         "",
         "https://github.com/eznas/fastpage.koplugin",
     }, "\n")
@@ -165,6 +230,16 @@ function FastPage:addToMainMenu(menu_items)
                 help_text = L(
                     "需先启用主开关。文件管理器、菜单等所有界面刷新也走 FAST。手动全刷、旋转屏幕、开关书等显式全刷仍保留，会顺带清残影。界面图标灰阶会随残影累积而变淡，定期手动全刷恢复。",
                     "Requires the master switch. Also applies FAST to file manager, menus and all UI. Explicit full refreshes (manual, rotation, book open/close) are kept and clear ghosting. UI grays may fade from ghosting; a manual full refresh restores them."),
+            },
+            {
+                text = L("屏幕中央下拉全刷", "Center pull-down full refresh"),
+                checked_func = isPullRefresh,
+                callback = function()
+                    G_reader_settings:saveSetting(PULL_REFRESH_KEY, not isPullRefresh())
+                end,
+                help_text = L(
+                    "独立于主开关，随时可用。开启后在屏幕中央（横向中间 50%、纵向 30%~70% 区域）向下滑动，立即整屏全刷清除残影。",
+                    "Independent of the master switch. When enabled, swipe down in the screen center (middle 50% width, 30%~70% height) to immediately full-refresh and clear ghosting."),
             },
             {
                 text = L("关于", "About"),
